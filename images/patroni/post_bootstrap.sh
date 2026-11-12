@@ -61,7 +61,7 @@ CREATE FUNCTION pgbouncer.get_auth(p_usename text)
 RETURNS TABLE(usename name, passwd text)
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
   SELECT rolname, rolpassword FROM pg_authid
-   WHERE rolname = p_usename AND rolname IN ('app', 'migrator')
+   WHERE rolname = p_usename AND rolname = 'app'
 $$;
 REVOKE ALL ON FUNCTION pgbouncer.get_auth(text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA pgbouncer TO pgbouncer_auth;

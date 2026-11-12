@@ -45,10 +45,10 @@
    │  haproxy (sidecar, binds 127.0.0.1)                        │
    └─────┬─────────────────┬────────────────┬──────────────────┘
          │  checks: pgN:8008 (/primary, /replica?lag=1MB)
-         │          + agent-check pgbouncerN:8009
+         │          via pgbouncerN:8009 (pooler alive + Patroni role)
    ┌─────▼──────┐   ┌──────▼─────┐   ┌──────▼─────┐
    │ DB node 1  │   │ DB node 2  │   │ DB node 3  │
-   │ pgbouncer1 │   │ pgbouncer2 │   │ pgbouncer3 │  :6432 (+ agent :8009)
+   │ pgbouncer1 │   │ pgbouncer2 │   │ pgbouncer3 │  :6432 (+ health :8009)
    │ pg1        │   │ pg2        │   │ pg3        │  PG :5432, Patroni :8008, pgBackRest :8432
    │ etcd1      │   │ etcd2      │   │ etcd3      │  :2379 client, :2380 peer
    └────────────┘   └────────────┘   └────────────┘
@@ -63,8 +63,8 @@
 |---|---|---|
 | `etcd1..3` | Distributed config store; holds Patroni leader lock (TTL) and cluster state | — |
 | `pg1..3` | PostgreSQL managed by Patroni; also runs `pgbackrest server` (TLS) for the repo host | etcd, backup |
-| `pgbouncer1..3` | Transaction pooling in front of local PostgreSQL; tiny TCP agent on :8009 reports `up`/`down` for HAProxy | pgN |
-| `haproxy` | Routes write/read/direct ports using Patroni REST health and PgBouncer agent | pgN, pgbouncerN |
+| `pgbouncer1..3` | Transaction pooling in front of local PostgreSQL; HTTP health listener on :8009 (pooler alive AND local Patroni role) for HAProxy | pgN |
+| `haproxy` | Routes write/read/direct ports using the pooler health endpoint (wraps Patroni REST) | pgN, pgbouncerN |
 | `backup` | pgBackRest repository (TLS server) + scheduled backups (supercronic) | pg1..3 |
 | `api` | NestJS reference app demonstrating the integration patterns | haproxy |
 | `migrate` | One-off job running TypeORM migrations via `:5002` before `api` starts | haproxy |
@@ -80,7 +80,7 @@ In the local testbed all of these run in one Compose project on one Docker netwo
 | 5001 | haproxy | Replicas via PgBouncer, lag ≤ 1 MB; falls back to primary when no replica is healthy |
 | 5002 | haproxy | Primary PostgreSQL directly (bypasses PgBouncer) — migrations, admin, `LISTEN/NOTIFY` |
 | 7000 | haproxy (127.0.0.1) | Stats page + `/metrics` |
-| 6432 / 8009 | pgbouncerN | Pooler / HAProxy agent |
+| 6432 / 8009 | pgbouncerN | Pooler / HAProxy health |
 | 5432 / 8008 / 8432 | pgN | PostgreSQL / Patroni REST / pgBackRest TLS server |
 | 2379 / 2380 | etcdN | Client / peer |
 
@@ -143,7 +143,7 @@ defaults
 listen primary            # :5000
   option httpchk OPTIONS /primary
   http-check expect status 200
-  server pg1 pgbouncer1:6432 check addr pg1 port 8008 agent-check agent-addr pgbouncer1 agent-port 8009 agent-inter 2s
+  server pg1 pgbouncer1:6432 check port 8009
   # pg2, pg3 identical
 
 frontend fe_replicas      # :5001
@@ -154,7 +154,7 @@ backend be_replicas
   balance leastconn
   option httpchk OPTIONS /replica?lag=1MB
   http-check expect status 200
-  server pg1 pgbouncer1:6432 check addr pg1 port 8008 agent-check agent-addr pgbouncer1 agent-port 8009 agent-inter 2s
+  server pg1 pgbouncer1:6432 check port 8009
   # pg2, pg3 identical
 
 backend be_primary_ro     # read fallback when no replica is healthy
@@ -170,7 +170,7 @@ listen primary_direct     # :5002
 ```
 
 - `on-marked-down shutdown-sessions` cuts connections to a demoted node immediately so clients reconnect to the new primary.
-- **PgBouncer liveness gap:** Patroni's check alone would keep routing to a node whose PgBouncer is dead. The `agent-check` against the PgBouncer agent (`pg_isready -p 6432` → `up`/`down`) closes this gap.
+- **PgBouncer liveness gap:** Patroni's check alone would keep routing to a node whose PgBouncer is dead. HAProxy health-checks `pgbouncerN:8009` instead: `health.sh` answers 200 only if PgBouncer responds on its unix socket **and** the local Patroni returns 200 for the same path (`/primary`, `/replica?lag=1MB`). A stopped pooler (connect failure) or frozen PgBouncer (probe timeout) therefore marks the node DOWN. *Design change (P2):* the originally specified `agent-check` was dropped because HAProxy ignores agent connect failures (`agent_status=L4TOUT`, server stays UP); only an explicit `down` reply counts, so it cannot detect a dead pooler. `primary_direct` (:5002) still checks Patroni directly.
 - Stats and Prometheus endpoint bound to `127.0.0.1:7000`.
 
 ### 5.2 PgBouncer (per DB node)
@@ -178,14 +178,14 @@ listen primary_direct     # :5002
 | Setting | Value |
 |---|---|
 | `pool_mode` | `transaction` |
-| `auth_type` / `auth_user` / `auth_query` | `scram-sha-256` / `pgbouncer_auth` / `SELECT * FROM pgbouncer.get_auth($1)` (SECURITY DEFINER, excludes superusers) |
+| `auth_type` / `auth_user` / `auth_query` | `scram-sha-256` / `pgbouncer_auth` / `SELECT * FROM pgbouncer.get_auth($1)` (SECURITY DEFINER; resolves only the `app` role — `migrator` uses `:5002` directly) |
 | `max_client_conn` | 1000 |
 | `default_pool_size` / `min_pool_size` / `reserve_pool_size` | 25 / 5 / 5 |
 | `server_check_query` | `select 1` |
 | `max_prepared_statements` | 200 |
 | Upstream | `pgN:5432` (testbed), `127.0.0.1:5432` (prod) |
 
-Custom image `images/pgbouncer/` = Alpine + PgBouncer + `socat` agent script.
+Custom image `images/pgbouncer/` = Alpine + PgBouncer + `socat` health listener (`health.sh`).
 
 **Transaction-mode constraints (enforced by convention + review):** no session `SET`, no session advisory locks (use `pg_advisory_xact_lock`), no `LISTEN` (use `:5002`), no client startup parameters such as `statement_timeout` (PgBouncer rejects or drops them — set timeouts at role level, §9.1).
 
@@ -363,7 +363,7 @@ Scrape targets: Patroni `/metrics` (8008), postgres_exporter (per node, `monitor
 | 3 | Disconnect primary from network | Old primary read-only before new promotion; split-brain watch reports 0 overlap |
 | 4a / 4b | Kill 1 etcd / kill 2 etcd | No impact / primary holds via failsafe, alert fires |
 | 5 | Kill quorum replica during writes | Commits continue on remaining replica, 0 acked writes lost |
-| 6 | Kill HAProxy; kill PgBouncer on primary | Auto restart; agent-check reroutes |
+| 6 | Kill HAProxy; kill PgBouncer on primary | Auto restart; health check reroutes |
 | 7 | 200 ms `netem` delay on one replica | Replica leaves `:5001` pool; returns after delay removed |
 | 8 | Restart old primary after #1 | Rejoins as replica via `pg_rewind`, streaming within 60 s |
 | 9 | PITR drill | Marker data restored exactly |
@@ -376,7 +376,7 @@ compose.monitoring.yml        # prometheus, alertmanager, grafana, exporters (pr
 .env.example
 images/
   patroni/                    # Dockerfile, entrypoint.sh, patroni.yml template, post_bootstrap.sh
-  pgbouncer/                  # Dockerfile, pgbouncer.ini template, agent.sh
+  pgbouncer/                  # Dockerfile, pgbouncer.ini template, health.sh
   backup/                     # Dockerfile, crontab
 config/
   haproxy/haproxy.cfg
@@ -400,7 +400,7 @@ docs/
 | Phase | Deliverable | Done when |
 |---|---|---|
 | P1 | etcd ×3 + Patroni ×3 (custom image, roles via post_bootstrap) | `patronictl list`: 1 leader, 2 replicas, `ANY 1` quorum over both; kill leader → new leader; old leader rejoins |
-| P2 | PgBouncer ×3 + HAProxy | `:5000` hits primary, `:5001` hits replicas, `:5002` direct; flips on failover; agent-check works |
+| P2 | PgBouncer ×3 + HAProxy | `:5000` hits primary, `:5001` hits replicas, `:5002` direct; flips on failover; dead/frozen pooler is routed around |
 | P3 | NestJS reference app | Unit + integration + e2e green, coverage ≥ 80% |
 | P4 | pgBackRest repo, schedule, `create_replica_methods`, PITR drill | Backup succeeds; PITR drill passes; replica rebuild from repo works |
 | P5 | Monitoring + alerts | Dashboards load; failover and lag alerts fire during a manual test |

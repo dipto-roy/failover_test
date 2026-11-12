@@ -24,6 +24,25 @@ x-patroni: &patroni
   shm_size: 512mb
   stop_grace_period: 60s
 
+x-pgbouncer: &pgbouncer
+  build:
+    context: ./images/pgbouncer
+    args:
+      ALPINE_VERSION: ${ALPINE_VERSION:?}
+      PGBOUNCER_VERSION: ${PGBOUNCER_VERSION:?}
+  image: pgha/pgbouncer:${PGBOUNCER_VERSION}
+  restart: unless-stopped
+  init: true
+
+x-pgbouncer-env: &pgbouncer-env
+  UPSTREAM_PORT: "5432"
+  PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:?}
+  PGB_MAX_CLIENT_CONN: ${PGB_MAX_CLIENT_CONN:?}
+  PGB_DEFAULT_POOL_SIZE: ${PGB_DEFAULT_POOL_SIZE:?}
+  PGB_MIN_POOL_SIZE: ${PGB_MIN_POOL_SIZE:?}
+  PGB_RESERVE_POOL_SIZE: ${PGB_RESERVE_POOL_SIZE:?}
+  PGB_MAX_PREPARED_STATEMENTS: ${PGB_MAX_PREPARED_STATEMENTS:?}
+
 x-patroni-env: &patroni-env
   PATRONI_SCOPE: ${PATRONI_SCOPE:?}
   DCS_ETCD3_HOSTS: etcd1:2379,etcd2:2379,etcd3:2379
@@ -161,6 +180,71 @@ services:
       etcd1: {condition: service_healthy}
       etcd2: {condition: service_healthy}
       etcd3: {condition: service_healthy}
+
+  pgbouncer1:
+    <<: *pgbouncer
+    container_name: pgbouncer1
+    hostname: pgbouncer1
+    environment:
+      <<: *pgbouncer-env
+      UPSTREAM_HOST: pg1
+    networks:
+      ha:
+        ipv4_address: 172.28.0.31
+    depends_on:
+      pg1: {condition: service_healthy}
+
+  pgbouncer2:
+    <<: *pgbouncer
+    container_name: pgbouncer2
+    hostname: pgbouncer2
+    environment:
+      <<: *pgbouncer-env
+      UPSTREAM_HOST: pg2
+    networks:
+      ha:
+        ipv4_address: 172.28.0.32
+    depends_on:
+      pg2: {condition: service_healthy}
+
+  pgbouncer3:
+    <<: *pgbouncer
+    container_name: pgbouncer3
+    hostname: pgbouncer3
+    environment:
+      <<: *pgbouncer-env
+      UPSTREAM_HOST: pg3
+    networks:
+      ha:
+        ipv4_address: 172.28.0.33
+    depends_on:
+      pg3: {condition: service_healthy}
+
+  haproxy:
+    image: ${HAPROXY_IMAGE:?}
+    container_name: haproxy
+    hostname: haproxy
+    restart: unless-stopped
+    volumes:
+      - ./images/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:5001:5001"
+      - "127.0.0.1:5002:5002"
+      - "127.0.0.1:7000:7000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 3s
+    networks:
+      ha:
+        ipv4_address: 172.28.0.40
+    depends_on:
+      pgbouncer1: {condition: service_healthy}
+      pgbouncer2: {condition: service_healthy}
+      pgbouncer3: {condition: service_healthy}
 
 networks:
   ha:

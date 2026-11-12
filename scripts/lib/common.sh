@@ -56,7 +56,7 @@ check() {
     echo "  PASS  $desc"; PASS=$((PASS + 1))
   else
     echo "  FAIL  $desc"; FAIL=$((FAIL + 1))
-    [[ -n $out ]] && printf '%s\n' "$out" | tail -5 | sed 's/^/        | /'
+    if [[ -n $out ]]; then printf '%s\n' "$out" | tail -5 | sed 's/^/        | /'; fi
   fi
 }
 
