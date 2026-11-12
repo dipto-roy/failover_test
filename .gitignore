@@ -1,0 +1,10 @@
+.env
+secrets/
+node_modules/
+dist/
+coverage/
+scripts/chaos/reports/*
+!scripts/chaos/reports/.gitkeep
+*.log
+.env.*
+!.env.example
