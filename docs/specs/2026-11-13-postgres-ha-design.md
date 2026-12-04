@@ -233,7 +233,7 @@ TypeOrmModule.forRootAsync({
 
 | File | Responsibility |
 |---|---|
-| `transient-error.ts` | Pure function `isTransient(err)`. Retryable: SQLSTATE `57P01`, `57P02`, `57P03`, class `08`, `25006` (write hit a demoted primary), `40001`, `40P01`; Node errors `ECONNRESET`, `ECONNREFUSED`, `EPIPE`, `ETIMEDOUT`; message "Connection terminated unexpectedly" |
+| `transient-error.ts` | Pure function `isTransient(err)`. Retryable: SQLSTATE `57P01`, `57P02`, `57P03`, class `08`, `25006` (write hit a demoted primary), `40001`, `40P01`; Node errors `ECONNRESET`, `ECONNREFUSED`, `EPIPE`, `ETIMEDOUT`; messages starting "Connection terminated" (covers "unexpectedly" and "due to connection timeout") and "timeout exceeded when trying to connect" (pg pool connect timeout during failover). The cause chain (`driverError`, `cause`) is unwrapped |
 | `backoff.ts` | Pure function: exponential backoff with full jitter, base 200 ms, cap 3.2 s |
 | `transaction-runner.service.ts` | `run(work, opts)` — runs `work(em)` inside `dataSource.transaction`; on transient error retries the **whole unit of work** until a 30 s budget (> RTO) is spent. Logs code + attempt; increments `db_tx_retries_total{code}` |
 | `db-router.service.ts` | `primary()` / `replica()` — explicit query runners for read-after-write paths |
@@ -243,12 +243,24 @@ TypeOrmModule.forRootAsync({
 
 If the connection drops during `COMMIT`, the outcome is unknown. Blind retry can duplicate a write. Critical writes therefore carry a client-supplied `idempotency_key` with a `UNIQUE` constraint. On retry, a unique violation (`23505`) on that constraint is treated as success and the existing row is returned. Retries happen only in `TransactionRunner` — never as a global HTTP interceptor.
 
+*Implementation (P3):* the insert is `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING ...`, followed by a `SELECT` by key when no row came back. This is the in-transaction form of "treat `23505` as success" (a raised `23505` would abort the transaction and block the follow-up read). A replay with a different payload returns **409**. `POST /orders` returns 201 on first write and 200 on an idempotent replay.
+
 ### 6.4 Read-after-write
 
 Default reads use replicas. Endpoints that must see a just-committed write (e.g. "create order → show order") read through `DbRouter.primary()`. Sync quorum (`synchronous_commit=on`) guarantees WAL flush on a replica, not replay, so replica reads may still be milliseconds stale.
 
+### 6.4a API surface (P3)
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /orders` | Body `{idempotencyKey, customerId, amountCents}` (camelCase, whitelisted, unknown fields → 400). 201 created / 200 replay / 409 key reused with other payload |
+| `GET /orders/:id` | Replica by default; `?consistency=strong` reads the primary |
+| `GET /orders?limit&offset` | Newest first, `limit` 1–100; same `consistency` switch |
+| `GET /health/live`, `/health/ready`, `/metrics` | As §6.5; readiness error bodies never include driver messages |
+
 ### 6.5 Migrations, health, shutdown
 
+- The `migrate` and `api` services are in Compose profile `app` (`COMPOSE_PROFILES=app docker compose up -d --build`) so the database tier (P1/P2) stays self-contained and testable alone. `migrate` uses `restart: on-failure:5` to ride out a primary that is still being elected.
 - Migrations run in a one-off `migrate` service as the `migrator` role through `:5002`; `api` starts only after `migrate` completes (`service_completed_successfully`). `CREATE INDEX CONCURRENTLY` migrations use `transaction: false`.
 - `@nestjs/terminus`: `/health/live` (process only — used by Docker healthcheck so DB failover never restarts app containers) and `/health/ready` (`SELECT 1` on primary, 1 s timeout; replica loss does not fail readiness because reads fall back to the primary).
 - `app.enableShutdownHooks()`; DataSource destroyed on shutdown.

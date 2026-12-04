@@ -246,6 +246,61 @@ services:
       pgbouncer2: {condition: service_healthy}
       pgbouncer3: {condition: service_healthy}
 
+  # Profile `app` keeps the P1/P2 database stack self-contained: COMPOSE_PROFILES=app docker compose up -d --build
+  # One-off: TypeORM migrations as `migrator`, straight to the primary on :5002 (bypasses PgBouncer).
+  migrate:
+    build:
+      context: ./api
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:26.12-alpine}
+    image: pgha/api:local
+    container_name: migrate
+    profiles: [app]
+    command: ["node", "dist/database/run-migrations.js"]
+    restart: on-failure:5
+    environment:
+      DB_HOST: haproxy
+      DB_DIRECT_PORT: "5002"
+      DB_NAME: appdb
+      DB_MIGRATOR_USER: migrator
+      DB_MIGRATOR_PASSWORD: ${MIGRATOR_PASSWORD:?}
+    networks:
+      ha:
+        ipv4_address: 172.28.0.50
+    depends_on:
+      haproxy: {condition: service_healthy}
+
+  # Reference app: writes -> haproxy:5000, reads -> haproxy:5001. Starts only after migrations succeed.
+  api:
+    image: pgha/api:local
+    container_name: api
+    profiles: [app]
+    restart: unless-stopped
+    init: true
+    environment:
+      PORT: "3000"
+      DB_HOST: haproxy
+      DB_WRITE_PORT: "5000"
+      DB_READ_PORT: "5001"
+      DB_USER: app
+      DB_PASSWORD: ${APP_PASSWORD:?}
+      DB_NAME: appdb
+    ports:
+      - "127.0.0.1:${API_PORT:-3290}:3000"
+    # Liveness only: a DB failover must never restart the app container.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    networks:
+      ha:
+        ipv4_address: 172.28.0.51
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      haproxy: {condition: service_healthy}
+
 networks:
   ha:
     ipam:
