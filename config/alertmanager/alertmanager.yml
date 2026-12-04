@@ -1,0 +1,16 @@
+# Testbed: alerts are visible in the Alertmanager UI only (no external receiver).
+# Production (P7): add a Slack/email receiver and route `severity=critical` to it.
+route:
+  receiver: ui-only
+  group_by: [alertname]
+  group_wait: 5s
+  group_interval: 30s
+  repeat_interval: 4h
+
+receivers:
+  - name: ui-only
+
+inhibit_rules:
+  # A missing primary makes HAProxy backends and sync-standby alerts redundant noise.
+  - source_matchers: [alertname="PostgresNoPrimary"]
+    target_matchers: [alertname=~"HAProxyBackendDown|SyncStandbyMissing"]

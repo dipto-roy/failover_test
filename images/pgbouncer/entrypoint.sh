@@ -14,6 +14,7 @@ require_int() {
 require UPSTREAM_HOST
 export UPSTREAM_HOST
 require PGBOUNCER_AUTH_PASSWORD
+require MONITOR_PASSWORD
 for v in UPSTREAM_PORT PGB_MAX_CLIENT_CONN PGB_DEFAULT_POOL_SIZE PGB_MIN_POOL_SIZE \
          PGB_RESERVE_POOL_SIZE PGB_MAX_PREPARED_STATEMENTS; do
   require_int "$v"
@@ -23,13 +24,17 @@ for v in PGB_MAX_CLIENT_CONN PGB_DEFAULT_POOL_SIZE; do
   [ "$val" -ge 1 ] || { echo "entrypoint: $v must be >= 1" >&2; exit 1; }
 done
 # userlist.txt is quote-delimited: refuse values that would break out of the field.
-case $PGBOUNCER_AUTH_PASSWORD in *\"*|*[![:print:]]*) echo "entrypoint: PGBOUNCER_AUTH_PASSWORD contains unsupported characters" >&2; exit 1;; esac
+for v in PGBOUNCER_AUTH_PASSWORD MONITOR_PASSWORD; do
+  eval "val=\${$v}"
+  case $val in *\"*|*[![:print:]]*) echo "entrypoint: $v contains unsupported characters" >&2; exit 1;; esac
+done
 
 umask 077
 envsubst < /opt/pgbouncer/pgbouncer.ini.tpl > /etc/pgbouncer/pgbouncer.ini
-# Only the auth_user needs a stored credential; app users are resolved via auth_query.
-printf '"pgbouncer_auth" "%s"\n' "$PGBOUNCER_AUTH_PASSWORD" > /etc/pgbouncer/userlist.txt
-unset PGBOUNCER_AUTH_PASSWORD
+# Stored credentials: the auth_user, and `monitor` (stats_users: read-only SHOW commands for the
+# exporter). App users are resolved via auth_query.
+printf '"pgbouncer_auth" "%s"\n"monitor" "%s"\n' "$PGBOUNCER_AUTH_PASSWORD" "$MONITOR_PASSWORD" > /etc/pgbouncer/userlist.txt
+unset PGBOUNCER_AUTH_PASSWORD MONITOR_PASSWORD
 
 # Health endpoint for HAProxy. If the listener dies the container healthcheck fails.
 # max-children + per-connection deadline: idle or slow clients cannot exhaust the container.

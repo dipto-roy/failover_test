@@ -38,6 +38,7 @@ x-pgbouncer: &pgbouncer
 x-pgbouncer-env: &pgbouncer-env
   UPSTREAM_PORT: "5432"
   PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:?}
+  MONITOR_PASSWORD: ${MONITOR_PASSWORD:?}
   PGB_MAX_CLIENT_CONN: ${PGB_MAX_CLIENT_CONN:?}
   PGB_DEFAULT_POOL_SIZE: ${PGB_DEFAULT_POOL_SIZE:?}
   PGB_MIN_POOL_SIZE: ${PGB_MIN_POOL_SIZE:?}
@@ -369,6 +370,8 @@ networks:
     ipam:
       config:
         - subnet: 172.28.0.0/16
+          # Auto-assigned addresses (monitoring containers) come from here, never colliding with the static ones above.
+          ip_range: 172.28.128.0/17
 
 volumes:
   etcd1-data:
