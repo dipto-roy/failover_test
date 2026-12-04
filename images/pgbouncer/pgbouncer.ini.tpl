@@ -9,6 +9,8 @@ listen_port = 6432
 ; TCP clients cannot log in as `pgbouncer` (no password, excluded from auth_query).
 unix_socket_dir = /run/pgbouncer
 admin_users = pgbouncer
+; Read-only console (SHOW STATS/POOLS/...) for the Prometheus exporter, over TCP.
+stats_users = monitor
 pidfile =
 auth_type = scram-sha-256
 auth_file = /etc/pgbouncer/userlist.txt

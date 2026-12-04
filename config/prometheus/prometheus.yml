@@ -1,0 +1,66 @@
+# Testbed: 5 s scrape/evaluation so alerts react within seconds. Production: 15 s is plenty.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
+scrape_configs:
+  - job_name: patroni
+    metrics_path: /metrics
+    static_configs:
+      - {targets: ["pg1:8008"], labels: {node: pg1}}
+      - {targets: ["pg2:8008"], labels: {node: pg2}}
+      - {targets: ["pg3:8008"], labels: {node: pg3}}
+
+  - job_name: postgres
+    static_configs:
+      - {targets: ["postgres-exporter1:9187"], labels: {node: pg1}}
+      - {targets: ["postgres-exporter2:9187"], labels: {node: pg2}}
+      - {targets: ["postgres-exporter3:9187"], labels: {node: pg3}}
+
+  - job_name: pgbouncer
+    static_configs:
+      - {targets: ["pgbouncer-exporter1:9127"], labels: {node: pg1}}
+      - {targets: ["pgbouncer-exporter2:9127"], labels: {node: pg2}}
+      - {targets: ["pgbouncer-exporter3:9127"], labels: {node: pg3}}
+
+  - job_name: haproxy
+    static_configs:
+      - targets: ["haproxy:7000"]
+
+  - job_name: etcd
+    static_configs:
+      - {targets: ["etcd1:2379"], labels: {node: etcd1}}
+      - {targets: ["etcd2:2379"], labels: {node: etcd2}}
+      - {targets: ["etcd3:2379"], labels: {node: etcd3}}
+
+  - job_name: pgbackrest
+    # Backup state changes at most daily; scrape slowly (the exporter shells out to `pgbackrest info`).
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["pgbackrest-exporter:9854"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: api
+    # Only present when the `app` profile is running; excluded from TargetDown.
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:3000"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

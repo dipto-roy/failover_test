@@ -1,0 +1,156 @@
+# Monitoring profile. Overlay on docker-compose.yml:
+#   docker compose -f docker-compose.yml -f compose.monitoring.yml --profile monitoring up -d --build
+# UIs bind to 127.0.0.1 only: Prometheus :9090, Alertmanager :9093, Grafana :3300 (admin / GRAFANA_ADMIN_PASSWORD).
+
+x-pg-exporter: &pg-exporter
+  image: ${POSTGRES_EXPORTER_IMAGE:?}
+  profiles: [monitoring]
+  restart: unless-stopped
+  networks: [ha]
+
+x-pgb-exporter: &pgb-exporter
+  image: ${PGBOUNCER_EXPORTER_IMAGE:?}
+  profiles: [monitoring]
+  restart: unless-stopped
+  networks: [ha]
+
+services:
+  postgres-exporter1:
+    <<: *pg-exporter
+    container_name: postgres-exporter1
+    environment:
+      DATA_SOURCE_URI: pg1:5432/postgres?sslmode=disable
+      DATA_SOURCE_USER: monitor
+      DATA_SOURCE_PASS: ${MONITOR_PASSWORD:?}
+    depends_on: {pg1: {condition: service_healthy}}
+  postgres-exporter2:
+    <<: *pg-exporter
+    container_name: postgres-exporter2
+    environment:
+      DATA_SOURCE_URI: pg2:5432/postgres?sslmode=disable
+      DATA_SOURCE_USER: monitor
+      DATA_SOURCE_PASS: ${MONITOR_PASSWORD:?}
+    depends_on: {pg2: {condition: service_healthy}}
+  postgres-exporter3:
+    <<: *pg-exporter
+    container_name: postgres-exporter3
+    environment:
+      DATA_SOURCE_URI: pg3:5432/postgres?sslmode=disable
+      DATA_SOURCE_USER: monitor
+      DATA_SOURCE_PASS: ${MONITOR_PASSWORD:?}
+    depends_on: {pg3: {condition: service_healthy}}
+
+  pgbouncer-exporter1:
+    <<: *pgb-exporter
+    container_name: pgbouncer-exporter1
+    environment:
+      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://monitor:${MONITOR_PASSWORD:?}@pgbouncer1:6432/pgbouncer?sslmode=disable
+    depends_on: {pgbouncer1: {condition: service_healthy}}
+  pgbouncer-exporter2:
+    <<: *pgb-exporter
+    container_name: pgbouncer-exporter2
+    environment:
+      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://monitor:${MONITOR_PASSWORD:?}@pgbouncer2:6432/pgbouncer?sslmode=disable
+    depends_on: {pgbouncer2: {condition: service_healthy}}
+  pgbouncer-exporter3:
+    <<: *pgb-exporter
+    container_name: pgbouncer-exporter3
+    environment:
+      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://monitor:${MONITOR_PASSWORD:?}@pgbouncer3:6432/pgbouncer?sslmode=disable
+    depends_on: {pgbouncer3: {condition: service_healthy}}
+
+  # Reads the pgBackRest repo (read-only) and reports backup age/status.
+  pgbackrest-exporter:
+    profiles: [monitoring]
+    build:
+      context: ./images/backup-exporter
+      args:
+        POSTGRES_VERSION: ${POSTGRES_VERSION:?}
+        PGBACKREST_EXPORTER_IMAGE: ${PGBACKREST_EXPORTER_IMAGE:?}
+    image: pgha/backup-exporter:${POSTGRES_VERSION}
+    container_name: pgbackrest-exporter
+    restart: unless-stopped
+    environment:
+      PGBACKREST_REPO1_CIPHER_PASS: ${PGBACKREST_CIPHER_PASSWORD:?}
+    volumes:
+      - ${BACKUP_PATH:-backup-repo}:/var/lib/pgbackrest:ro
+      - ./config/pgbackrest/backup.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - tls-backup:/etc/pgbackrest/tls:ro
+    networks: [ha]
+    depends_on: {backup: {condition: service_healthy}}
+
+  # Filesystem usage for the data and backup volumes (mounted read-only under /data/* and /backup).
+  node-exporter:
+    profiles: [monitoring]
+    image: ${NODE_EXPORTER_IMAGE:?}
+    container_name: node-exporter
+    restart: unless-stopped
+    command:
+      - --collector.disable-defaults
+      - --collector.filesystem
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|etc|run)($|/)
+    volumes:
+      - pg1-data:/data/pg1:ro
+      - pg2-data:/data/pg2:ro
+      - pg3-data:/data/pg3:ro
+      - ${BACKUP_PATH:-backup-repo}:/backup:ro
+    networks: [ha]
+
+  prometheus:
+    profiles: [monitoring]
+    image: ${PROMETHEUS_IMAGE:?}
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    networks: [ha]
+    depends_on: [alertmanager]
+
+  alertmanager:
+    profiles: [monitoring]
+    image: ${ALERTMANAGER_IMAGE:?}
+    container_name: alertmanager
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./config/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    networks: [ha]
+
+  grafana:
+    profiles: [monitoring]
+    image: ${GRAFANA_IMAGE:?}
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3300}:3000"
+    networks: [ha]
+    depends_on: [prometheus]
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:

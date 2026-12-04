@@ -7,7 +7,9 @@ PATRONI_CFG=/etc/patroni/patroni.yml
 PASS=0
 FAIL=0
 
-dc() { docker compose -f "$ROOT/docker-compose.yml" --env-file "$ROOT/.env" "$@"; }
+# Compose files; a script may append more (e.g. DC_FILES+=(-f "$ROOT/compose.monitoring.yml")).
+DC_FILES=(-f "$ROOT/docker-compose.yml")
+dc() { docker compose "${DC_FILES[@]}" --env-file "$ROOT/.env" "$@"; }
 
 # ensure_certs : pgBackRest TLS material must exist before the stack starts (bind mounts)
 ensure_certs() { "$ROOT/scripts/gen-certs.sh" >/dev/null; }

@@ -296,7 +296,18 @@ PostgreSQL max_connections 200 = app pools + migrator + monitor + replication + 
 
 ## 8. Monitoring and alerting (`compose.monitoring.yml`, profile `monitoring`)
 
-Scrape targets: Patroni `/metrics` (8008), postgres_exporter (per node, `monitor` role), pgbouncer_exporter (per node), HAProxy built-in exporter, etcd `/metrics`, `api` `/metrics`. Grafana dashboards and datasources are provisioned from files. Alertmanager routes to its UI in the testbed; the production receiver (Slack/email) is configured by env.
+Scrape targets: Patroni `/metrics` (8008), postgres_exporter (per node, `monitor` role), pgbouncer_exporter (per node), HAProxy built-in exporter, etcd `/metrics`, `api` `/metrics`, pgbackrest_exporter (backup age/status), node_exporter (filesystem usage of the data and backup volumes). Grafana dashboards and datasources are provisioned from files. Alertmanager routes to its UI in the testbed; the production receiver (Slack/email) is added in P7.
+
+Testbed endpoints (all on 127.0.0.1): Prometheus `:9090`, Alertmanager `:9093`, Grafana `:3300` (`admin` / `GRAFANA_ADMIN_PASSWORD`). Start with `docker compose -f docker-compose.yml -f compose.monitoring.yml --profile monitoring up -d --build`.
+
+*Design notes (P5):*
+- **PgBouncer metrics:** the exporter logs in as `monitor` over TCP, so PgBouncer has `stats_users = monitor` and a stored credential for it in `userlist.txt` (read-only `SHOW` commands only; `admin_users` stays socket-only).
+- **Backup age:** `pgbackrest_exporter` runs in an image built on the backup image (same pgBackRest binary), with the repo mounted read-only. `BackupTooOld` uses the newest backup of any type.
+- **Failover detection:** `PatroniFailover` watches the cluster timeline, which advances on every promotion.
+- **`HAProxyBackendDown`** covers `primary`, `primary_direct` and `be_primary_ro`. `be_replicas` is excluded because it may be empty while reads fall back to the primary.
+- **Added beyond the table:** `TargetDown` (a dead exporter would silently blind the alerts that depend on it; `api` and `etcd` excluded) and an Alertmanager inhibit rule (`PostgresNoPrimary` suppresses `HAProxyBackendDown` and `SyncStandbyMissing`).
+- **Testbed scrape/eval interval is 5 s** so alerts react within seconds; production 15 s is sufficient.
+- **Disk usage in the testbed:** all Docker volumes share one host filesystem, so every volume reports the same percentage. On VMs each volume is its own filesystem.
 
 | Alert | Condition | Severity |
 |---|---|---|

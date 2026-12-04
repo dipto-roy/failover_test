@@ -1,0 +1,117 @@
+# Alert rules (spec §8). Unit-tested by config/prometheus/tests/alerts.test.yml:
+#   scripts/test-alert-rules.sh
+groups:
+  - name: postgres-ha-critical
+    rules:
+      - alert: PostgresNoPrimary
+        expr: (sum(patroni_primary{job="patroni"}) or vector(0)) < 1
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: No PostgreSQL primary
+          description: No Patroni member has reported the primary role for 30 s. Writes are failing. Check `patronictl list`.
+
+      - alert: SyncStandbyMissing
+        # Quorum mode (ANY 1) exposes qualifying standbys as patroni_quorum_standby; sync mode as patroni_sync_standby.
+        # Gated on a primary existing so it does not duplicate PostgresNoPrimary.
+        expr: |
+          (sum(patroni_sync_standby{job="patroni"}) + sum(patroni_quorum_standby{job="patroni"}) == 0)
+          and on() (sum(patroni_primary{job="patroni"}) == 1)
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: No synchronous/quorum standby
+          description: The primary has no synchronous standby. A primary failure now risks losing acknowledged commits (RPO > 0). Writes continue (non-strict mode).
+
+      - alert: WalArchiveFailing
+        # Failures with no successful archive in the same window = stuck. A burst that then succeeds (bootstrap
+        # before the stanza exists, a short repo blip) self-heals via retry and does not alert.
+        expr: |
+          increase(pg_stat_archiver_failed_count{job="postgres"}[5m]) > 0
+          and increase(pg_stat_archiver_archived_count{job="postgres"}[5m]) == 0
+        labels: {severity: critical}
+        annotations:
+          summary: "WAL archiving failing on {{ $labels.node }}"
+          description: archive_command failed in the last 5 m and no segment was archived. WAL accumulates on the primary and PITR coverage has a gap. Check the backup host and `pgbackrest` logs.
+
+      - alert: BackupTooOld
+        # Newest backup of any type (full/diff/incr). The schedule runs daily, so 26 h = one missed run plus slack.
+        expr: min by (stanza) (pgbackrest_backup_since_last_completion_seconds{job="pgbackrest"}) > 93600
+        labels: {severity: critical}
+        annotations:
+          summary: "Last successful backup of {{ $labels.stanza }} is over 26 h old"
+          description: The scheduled backup has not completed. Run `pgbackrest --stanza={{ $labels.stanza }} backup` and check the backup host.
+
+      - alert: EtcdMemberDown
+        expr: up{job="etcd"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "etcd member {{ $labels.node }} down"
+          description: One etcd member is unreachable. Two failures lose quorum; failover is then impossible and Patroni falls back to failsafe mode.
+
+      - alert: HAProxyBackendDown
+        # be_replicas is excluded on purpose: it may be empty while reads fall back to the primary (be_primary_ro).
+        expr: haproxy_backend_active_servers{job="haproxy", proxy=~"primary|primary_direct|be_primary_ro"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "HAProxy backend {{ $labels.proxy }} has no healthy server"
+          description: Clients routed through this backend cannot connect.
+
+  - name: postgres-ha-warning
+    rules:
+      - alert: PatroniFailover
+        # Every promotion (failover or switchover) starts a new timeline, so a timeline change means the leader changed.
+        expr: changes(max(patroni_postgres_timeline{job="patroni"})[10m:5s]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: PostgreSQL leader changed
+          description: The cluster timeline changed in the last 10 m (failover or switchover). Confirm the old leader rejoined as a replica.
+
+      - alert: ReplicaLagHigh
+        # Bytes are measured on the primary (pg_stat_replication); seconds on the replica (replay lag, 0 when idle).
+        expr: |
+          pg_replication_lag_seconds{job="postgres"} > 10
+          or
+          pg_stat_replication_pg_wal_lsn_diff{job="postgres"} > 10 * 1024 * 1024
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Replica lag high ({{ $labels.node }})"
+          description: A replica is more than 10 MB or 10 s behind. HAProxy removes it from the read pool above 1 MB.
+
+      - alert: ReplicationSlotWalHigh
+        expr: pg_replication_slots_pg_wal_lsn_diff{job="postgres"} > 5 * 1024 * 1024 * 1024
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Replication slot {{ $labels.slot_name }} retains over 5 GB of WAL"
+          description: A dead or slow replica holds WAL on the primary. max_slot_wal_keep_size caps it; fix or drop the slot before the disk fills.
+
+      - alert: DiskUsageHigh
+        expr: |
+          (1 - node_filesystem_avail_bytes{job="node", mountpoint=~"/(data|backup).*"}
+             / node_filesystem_size_bytes{job="node", mountpoint=~"/(data|backup).*"}) > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.mountpoint }} is over 80% full"
+          description: Data or backup volume usage is above 80%.
+
+      - alert: PgBouncerClientsWaiting
+        expr: pgbouncer_pools_client_waiting_connections{job="pgbouncer", database!="pgbouncer"} > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Clients are queueing in PgBouncer on {{ $labels.node }}"
+          description: Pool is saturated (cl_waiting > 0). Check long transactions or raise default_pool_size.
+
+      - alert: TargetDown
+        # Without this, a dead exporter silently disables the alerts that depend on it. `api` only runs with the app profile.
+        expr: up{job!~"api|etcd"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Scrape target {{ $labels.job }}/{{ $labels.instance }} is down"
+          description: Prometheus cannot scrape this target, so alerts that rely on it are blind.

@@ -1,0 +1,257 @@
+# promtool unit tests for alerts.yml. Run: scripts/test-alert-rules.sh
+rule_files:
+  - ../alerts.yml
+evaluation_interval: 5s
+
+tests:
+  - name: PostgresNoPrimary fires only after 30s without a primary
+    interval: 5s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '1x6 0x20'}
+      - {series: 'patroni_primary{job="patroni",node="pg2"}', values: '0x26'}
+    alert_rule_test:
+      - {eval_time: 40s, alertname: PostgresNoPrimary, exp_alerts: []}
+      - eval_time: 90s
+        alertname: PostgresNoPrimary
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No PostgreSQL primary
+              description: No Patroni member has reported the primary role for 30 s. Writes are failing. Check `patronictl list`.
+
+  - name: PostgresNoPrimary also fires when every Patroni target vanishes
+    interval: 5s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '1x3 stale'}
+    alert_rule_test:
+      - eval_time: 120s
+        alertname: PostgresNoPrimary
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No PostgreSQL primary
+              description: No Patroni member has reported the primary role for 30 s. Writes are failing. Check `patronictl list`.
+
+  - name: a 20s failover does not raise PostgresNoPrimary
+    interval: 5s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '1x6 0x4 0x20'}
+      - {series: 'patroni_primary{job="patroni",node="pg2"}', values: '0x6 0x4 1x20'}
+    alert_rule_test:
+      - {eval_time: 60s, alertname: PostgresNoPrimary, exp_alerts: []}
+
+  - name: SyncStandbyMissing fires when a primary has no quorum standby for 1m
+    interval: 10s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '1x20'}
+      - {series: 'patroni_quorum_standby{job="patroni",node="pg2"}', values: '1x6 0x14'}
+      - {series: 'patroni_quorum_standby{job="patroni",node="pg3"}', values: '1x6 0x14'}
+      - {series: 'patroni_sync_standby{job="patroni",node="pg2"}', values: '0x20'}
+      - {series: 'patroni_sync_standby{job="patroni",node="pg3"}', values: '0x20'}
+    alert_rule_test:
+      - {eval_time: 90s, alertname: SyncStandbyMissing, exp_alerts: []}
+      - eval_time: 150s
+        alertname: SyncStandbyMissing
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No synchronous/quorum standby
+              description: The primary has no synchronous standby. A primary failure now risks losing acknowledged commits (RPO > 0). Writes continue (non-strict mode).
+
+  - name: SyncStandbyMissing stays quiet when one standby remains, or when there is no primary
+    interval: 10s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '1x20'}
+      - {series: 'patroni_quorum_standby{job="patroni",node="pg2"}', values: '1x20'}
+      - {series: 'patroni_quorum_standby{job="patroni",node="pg3"}', values: '0x20'}
+    alert_rule_test:
+      - {eval_time: 190s, alertname: SyncStandbyMissing, exp_alerts: []}
+
+  - name: SyncStandbyMissing is suppressed while there is no primary (PostgresNoPrimary covers it)
+    interval: 10s
+    input_series:
+      - {series: 'patroni_primary{job="patroni",node="pg1"}', values: '0x20'}
+      - {series: 'patroni_quorum_standby{job="patroni",node="pg2"}', values: '0x20'}
+    alert_rule_test:
+      - {eval_time: 190s, alertname: SyncStandbyMissing, exp_alerts: []}
+
+  - name: WalArchiveFailing fires when failed_count increases, not when it is flat
+    interval: 30s
+    input_series:
+      - {series: 'pg_stat_archiver_failed_count{job="postgres",node="pg1"}', values: '0x5 1 2 3 3 3'}
+      - {series: 'pg_stat_archiver_failed_count{job="postgres",node="pg2"}', values: '7x10'}
+      - {series: 'pg_stat_archiver_archived_count{job="postgres",node="pg1"}', values: '10x10'}
+      # pg3: failures then recovery (archived advances) -> stays quiet
+      - {series: 'pg_stat_archiver_failed_count{job="postgres",node="pg3"}', values: '0x5 1 2 3 3 3'}
+      - {series: 'pg_stat_archiver_archived_count{job="postgres",node="pg3"}', values: '0x5 0 0 0 1 2'}
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: WalArchiveFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: postgres, node: pg1}
+            exp_annotations:
+              summary: "WAL archiving failing on pg1"
+              description: archive_command failed in the last 5 m and no segment was archived. WAL accumulates on the primary and PITR coverage has a gap. Check the backup host and `pgbackrest` logs.
+
+  - name: BackupTooOld fires past 26h using the newest backup of any type
+    interval: 1h
+    input_series:
+      # full is 60h old, diff 27h old -> newest is 27h -> fires
+      - {series: 'pgbackrest_backup_since_last_completion_seconds{job="pgbackrest",stanza="main",backup_type="full"}', values: '216000x3'}
+      - {series: 'pgbackrest_backup_since_last_completion_seconds{job="pgbackrest",stanza="main",backup_type="diff"}', values: '97200x3'}
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: BackupTooOld
+        exp_alerts:
+          - exp_labels: {severity: critical, stanza: main}
+            exp_annotations:
+              summary: "Last successful backup of main is over 26 h old"
+              description: The scheduled backup has not completed. Run `pgbackrest --stanza=main backup` and check the backup host.
+
+  - name: BackupTooOld stays quiet when a recent incremental exists
+    interval: 1h
+    input_series:
+      - {series: 'pgbackrest_backup_since_last_completion_seconds{job="pgbackrest",stanza="main",backup_type="full"}', values: '216000x3'}
+      - {series: 'pgbackrest_backup_since_last_completion_seconds{job="pgbackrest",stanza="main",backup_type="incr"}', values: '3600x3'}
+    alert_rule_test:
+      - {eval_time: 1h, alertname: BackupTooOld, exp_alerts: []}
+
+  - name: EtcdMemberDown needs 1m of downtime
+    interval: 10s
+    input_series:
+      - {series: 'up{job="etcd",node="etcd2"}', values: '1x3 0x20'}
+      - {series: 'up{job="etcd",node="etcd1"}', values: '1x23'}
+    alert_rule_test:
+      - {eval_time: 60s, alertname: EtcdMemberDown, exp_alerts: []}
+      - eval_time: 120s
+        alertname: EtcdMemberDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: etcd, node: etcd2}
+            exp_annotations:
+              summary: "etcd member etcd2 down"
+              description: One etcd member is unreachable. Two failures lose quorum; failover is then impossible and Patroni falls back to failsafe mode.
+
+  - name: HAProxyBackendDown covers write/read-fallback backends but not be_replicas
+    interval: 5s
+    input_series:
+      - {series: 'haproxy_backend_active_servers{job="haproxy",proxy="primary"}', values: '1x3 0x20'}
+      - {series: 'haproxy_backend_active_servers{job="haproxy",proxy="be_replicas"}', values: '0x23'}
+    alert_rule_test:
+      - {eval_time: 25s, alertname: HAProxyBackendDown, exp_alerts: []}
+      - eval_time: 80s
+        alertname: HAProxyBackendDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: haproxy, proxy: primary}
+            exp_annotations:
+              summary: "HAProxy backend primary has no healthy server"
+              description: Clients routed through this backend cannot connect.
+
+  - name: PatroniFailover fires when the timeline advances and stays quiet otherwise
+    interval: 5s
+    input_series:
+      - {series: 'patroni_postgres_timeline{job="patroni",node="pg1"}', values: '3x12 _x30'}
+      - {series: 'patroni_postgres_timeline{job="patroni",node="pg2"}', values: '3x12 4x30'}
+    alert_rule_test:
+      - {eval_time: 50s, alertname: PatroniFailover, exp_alerts: []}
+      - eval_time: 90s
+        alertname: PatroniFailover
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: PostgreSQL leader changed
+              description: The cluster timeline changed in the last 10 m (failover or switchover). Confirm the old leader rejoined as a replica.
+
+  - name: ReplicaLagHigh fires on bytes (primary view) after 2m
+    interval: 30s
+    input_series:
+      - {series: 'pg_stat_replication_pg_wal_lsn_diff{job="postgres",node="pg3",application_name="pg1"}', values: '0x2 20971520x20'}
+    alert_rule_test:
+      - {eval_time: 90s, alertname: ReplicaLagHigh, exp_alerts: []}
+      - eval_time: 5m
+        alertname: ReplicaLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: postgres, node: pg3, application_name: pg1}
+            exp_annotations:
+              summary: "Replica lag high (pg3)"
+              description: A replica is more than 10 MB or 10 s behind. HAProxy removes it from the read pool above 1 MB.
+
+  - name: ReplicaLagHigh fires on seconds (replica view) after 2m
+    interval: 30s
+    input_series:
+      - {series: 'pg_replication_lag_seconds{job="postgres",node="pg2"}', values: '0x2 30x20'}
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ReplicaLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: postgres, node: pg2}
+            exp_annotations:
+              summary: "Replica lag high (pg2)"
+              description: A replica is more than 10 MB or 10 s behind. HAProxy removes it from the read pool above 1 MB.
+
+  - name: ReplicaLagHigh ignores lag under the thresholds
+    interval: 30s
+    input_series:
+      - {series: 'pg_replication_lag_seconds{job="postgres",node="pg2"}', values: '5x20'}
+      - {series: 'pg_stat_replication_pg_wal_lsn_diff{job="postgres",node="pg3",application_name="pg2"}', values: '1048576x20'}
+    alert_rule_test:
+      - {eval_time: 8m, alertname: ReplicaLagHigh, exp_alerts: []}
+
+  - name: ReplicationSlotWalHigh fires over 5 GB retained after 5m
+    interval: 1m
+    input_series:
+      - {series: 'pg_replication_slots_pg_wal_lsn_diff{job="postgres",node="pg3",slot_name="pg2"}', values: '6442450944x10'}
+      - {series: 'pg_replication_slots_pg_wal_lsn_diff{job="postgres",node="pg3",slot_name="pg1"}', values: '1048576x10'}
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ReplicationSlotWalHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: postgres, node: pg3, slot_name: pg2}
+            exp_annotations:
+              summary: "Replication slot pg2 retains over 5 GB of WAL"
+              description: A dead or slow replica holds WAL on the primary. max_slot_wal_keep_size caps it; fix or drop the slot before the disk fills.
+
+  - name: DiskUsageHigh fires for a volume over 80% and ignores others
+    interval: 1m
+    input_series:
+      - {series: 'node_filesystem_size_bytes{job="node",mountpoint="/data/pg1"}', values: '100x10'}
+      - {series: 'node_filesystem_avail_bytes{job="node",mountpoint="/data/pg1"}', values: '15x10'}
+      - {series: 'node_filesystem_size_bytes{job="node",mountpoint="/backup"}', values: '100x10'}
+      - {series: 'node_filesystem_avail_bytes{job="node",mountpoint="/backup"}', values: '50x10'}
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DiskUsageHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node, mountpoint: /data/pg1}
+            exp_annotations:
+              summary: "/data/pg1 is over 80% full"
+              description: Data or backup volume usage is above 80%.
+
+  - name: PgBouncerClientsWaiting fires on a user pool but ignores the admin pseudo-database
+    interval: 10s
+    input_series:
+      - {series: 'pgbouncer_pools_client_waiting_connections{job="pgbouncer",node="pg1",database="appdb"}', values: '0x3 4x20'}
+      - {series: 'pgbouncer_pools_client_waiting_connections{job="pgbouncer",node="pg2",database="pgbouncer"}', values: '9x23'}
+    alert_rule_test:
+      - {eval_time: 60s, alertname: PgBouncerClientsWaiting, exp_alerts: []}
+      - eval_time: 120s
+        alertname: PgBouncerClientsWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, job: pgbouncer, node: pg1, database: appdb}
+            exp_annotations:
+              summary: "Clients are queueing in PgBouncer on pg1"
+              description: Pool is saturated (cl_waiting > 0). Check long transactions or raise default_pool_size.
+
+  - name: TargetDown fires for a dead exporter but not for api or etcd
+    interval: 10s
+    input_series:
+      - {series: 'up{job="postgres",instance="postgres-exporter1:9187"}', values: '0x20'}
+      - {series: 'up{job="api",instance="api:3000"}', values: '0x20'}
+      - {series: 'up{job="etcd",instance="etcd1:2379"}', values: '0x20'}
+    alert_rule_test:
+      - eval_time: 150s
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: {severity: warning, job: postgres, instance: "postgres-exporter1:9187"}
+            exp_annotations:
+              summary: "Scrape target postgres/postgres-exporter1:9187 is down"
+              description: Prometheus cannot scrape this target, so alerts that rely on it are blind.
