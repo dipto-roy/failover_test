@@ -61,6 +61,7 @@ writer() {
 }
 
 echo "== P1: bring up cluster"
+ensure_certs
 dc up -d --build --wait --wait-timeout 240 etcd1 etcd2 etcd3 pg1 pg2 pg3 >/dev/null 2>&1
 wait_for 120 "cluster healthy" cluster_healthy || true
 

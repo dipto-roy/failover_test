@@ -42,7 +42,10 @@ bootstrap:
         wal_keep_size: 1GB
         max_slot_wal_keep_size: 10GB
         synchronous_commit: "on"
-        archive_mode: "off"          # enabled in P4 together with pgBackRest
+        archive_mode: "on"
+        archive_command: "pgbackrest --stanza=main archive-push %p"
+        archive_timeout: 60s
+        restore_command: 'pgbackrest --stanza=main archive-get %f "%p"'
         password_encryption: scram-sha-256
         log_min_duration_statement: 500ms
         log_lock_waits: "on"
@@ -80,8 +83,16 @@ postgresql:
     - host all all 127.0.0.1/32 scram-sha-256
     - host replication replicator 127.0.0.1/32 scram-sha-256
 ${PATRONI_REPLICATION_HBA}    - host all app,migrator,monitor,pgbouncer_auth ${PATRONI_SUBNET} scram-sha-256
+  # Rebuild from the backup repo first (no load on the primary); fall back to basebackup,
+  # which is also what bootstraps the very first replicas before the repo has a backup.
   create_replica_methods:
-    - basebackup          # pgbackrest is added in P4
+    - pgbackrest
+    - basebackup
+  pgbackrest:
+    command: pgbackrest --stanza=main --delta --type=standby restore
+    keep_data: true
+    no_leader: true
+    no_params: true
   basebackup:
     max-rate: 100M
     checkpoint: fast

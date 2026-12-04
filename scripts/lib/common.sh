@@ -9,6 +9,9 @@ FAIL=0
 
 dc() { docker compose -f "$ROOT/docker-compose.yml" --env-file "$ROOT/.env" "$@"; }
 
+# ensure_certs : pgBackRest TLS material must exist before the stack starts (bind mounts)
+ensure_certs() { "$ROOT/scripts/gen-certs.sh" >/dev/null; }
+
 # psql_on <service> <psql args...> : run psql as postgres over the local socket
 psql_on() {
   local node=$1; shift

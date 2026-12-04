@@ -43,4 +43,16 @@ envsubst "$(printf '${%s} ' "${REQUIRED[@]}" PATRONI_REPLICATION_HBA)" \
 mkdir -p "${PGDATA:-/var/lib/postgresql/data}/pgdata"
 chmod 0700 "${PGDATA:-/var/lib/postgresql/data}/pgdata"
 
+# pgBackRest TLS server (lets the repo host run backups against this node). Restarted if it dies;
+# Patroni stays the foreground process so it receives Docker's stop signal directly.
+if [[ -f /etc/pgbackrest/pgbackrest.conf ]]; then
+  (
+    while true; do
+      pgbackrest server || true
+      echo "pgbackrest server exited; restarting in 2s" >&2
+      sleep 2
+    done
+  ) &
+fi
+
 exec patroni /etc/patroni/patroni.yml

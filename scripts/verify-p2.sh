@@ -76,6 +76,7 @@ config_is() { [[ "$(pgb_config | awk -F'|' -v k="$1" '$1==k{print $2}')" == "$2"
 
 # ---- bring up --------------------------------------------------------------
 echo "== P2: bring up stack"
+ensure_certs
 dc up -d --build --wait --wait-timeout 300 >/dev/null 2>&1 || { echo "stack failed to start"; exit 1; }
 wait_for 120 "cluster healthy" cluster_healthy || true
 docker run -d --name "$CLIENT" --network pgha_ha --entrypoint sleep "$(dc config --images | grep pgbouncer | head -1)" infinity >/dev/null

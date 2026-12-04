@@ -48,6 +48,7 @@ key_count() { sql_leader -c "SELECT count(*) FROM orders WHERE idempotency_key L
 
 # ---- bring up --------------------------------------------------------------
 echo "== P3: bring up stack (database tier, then migrate + api)"
+ensure_certs
 COMPOSE_PROFILES= dc up -d --build --wait --wait-timeout 300 >/dev/null 2>&1 || { echo "database tier failed to start"; exit 1; }
 wait_for 120 "cluster healthy" cluster_healthy || true
 dc up -d --build api >/dev/null 2>&1 || { echo "api failed to start"; exit 1; }

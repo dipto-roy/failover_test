@@ -18,6 +18,7 @@ x-patroni: &patroni
     args:
       POSTGRES_VERSION: ${POSTGRES_VERSION:?}
       PATRONI_VERSION: ${PATRONI_VERSION:?}
+      PGBACKREST_VERSION: ${PGBACKREST_VERSION:?}
   image: pgha/patroni:${POSTGRES_VERSION}-${PATRONI_VERSION}
   restart: unless-stopped
   init: true
@@ -139,6 +140,8 @@ services:
       PATRONI_NAME: pg1
     volumes:
       - pg1-data:/var/lib/postgresql/data
+      - ./config/pgbackrest/pg.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - tls-pg1:/etc/pgbackrest/tls:ro
     networks:
       ha:
         ipv4_address: 172.28.0.11
@@ -146,6 +149,7 @@ services:
       etcd1: {condition: service_healthy}
       etcd2: {condition: service_healthy}
       etcd3: {condition: service_healthy}
+      backup: {condition: service_healthy}
 
   pg2:
     <<: *patroni
@@ -156,6 +160,8 @@ services:
       PATRONI_NAME: pg2
     volumes:
       - pg2-data:/var/lib/postgresql/data
+      - ./config/pgbackrest/pg.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - tls-pg2:/etc/pgbackrest/tls:ro
     networks:
       ha:
         ipv4_address: 172.28.0.12
@@ -163,6 +169,7 @@ services:
       etcd1: {condition: service_healthy}
       etcd2: {condition: service_healthy}
       etcd3: {condition: service_healthy}
+      backup: {condition: service_healthy}
 
   pg3:
     <<: *patroni
@@ -173,6 +180,8 @@ services:
       PATRONI_NAME: pg3
     volumes:
       - pg3-data:/var/lib/postgresql/data
+      - ./config/pgbackrest/pg.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - tls-pg3:/etc/pgbackrest/tls:ro
     networks:
       ha:
         ipv4_address: 172.28.0.13
@@ -180,6 +189,60 @@ services:
       etcd1: {condition: service_healthy}
       etcd2: {condition: service_healthy}
       etcd3: {condition: service_healthy}
+      backup: {condition: service_healthy}
+
+  # pgBackRest insists that TLS keys are owned by the service user (or root), but bind-mounted host files keep
+  # the host uid. This root one-shot copies the keys into per-host volumes with the right owner and 0600 mode.
+  tls-init:
+    image: pgha/backup:${POSTGRES_VERSION}
+    container_name: tls-init
+    user: root
+    restart: "no"
+    entrypoint: ["bash", "-euc"]
+    command:
+      - |
+        for h in backup pg1 pg2 pg3; do
+          install -m 0644 -o postgres -g postgres -t /tls/$$h /src/$$h/ca.crt /src/$$h/tls.crt
+          install -m 0600 -o postgres -g postgres -t /tls/$$h /src/$$h/tls.key
+        done
+    volumes:
+      - ./secrets/pgbackrest/backup:/src/backup:ro
+      - ./secrets/pgbackrest/pg1:/src/pg1:ro
+      - ./secrets/pgbackrest/pg2:/src/pg2:ro
+      - ./secrets/pgbackrest/pg3:/src/pg3:ro
+      - tls-backup:/tls/backup
+      - tls-pg1:/tls/pg1
+      - tls-pg2:/tls/pg2
+      - tls-pg3:/tls/pg3
+    networks:
+      - ha
+
+  # pgBackRest repo host: TLS server for the nodes + scheduled backups (supercronic).
+  # Also runs the idempotent bootstrap (stanza-create, check, first full backup) once a primary exists.
+  backup:
+    build:
+      context: ./images/backup
+      args:
+        POSTGRES_VERSION: ${POSTGRES_VERSION:?}
+        PGBACKREST_VERSION: ${PGBACKREST_VERSION:?}
+        SUPERCRONIC_VERSION: ${SUPERCRONIC_VERSION:?}
+    image: pgha/backup:${POSTGRES_VERSION}
+    container_name: backup
+    hostname: backup
+    restart: unless-stopped
+    init: true
+    environment:
+      PGBACKREST_REPO1_CIPHER_PASS: ${PGBACKREST_CIPHER_PASSWORD:?}
+    volumes:
+      # BACKUP_PATH: named volume by default; an absolute host path (owned by uid 999) for a separate disk.
+      - ${BACKUP_PATH:-backup-repo}:/var/lib/pgbackrest
+      - ./config/pgbackrest/backup.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - tls-backup:/etc/pgbackrest/tls:ro
+    networks:
+      ha:
+        ipv4_address: 172.28.0.60
+    depends_on:
+      tls-init: {condition: service_completed_successfully}
 
   pgbouncer1:
     <<: *pgbouncer
@@ -314,3 +377,8 @@ volumes:
   pg1-data:
   pg2-data:
   pg3-data:
+  backup-repo:
+  tls-backup:
+  tls-pg1:
+  tls-pg2:
+  tls-pg3:

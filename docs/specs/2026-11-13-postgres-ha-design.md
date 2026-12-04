@@ -279,10 +279,13 @@ PostgreSQL max_connections 200 = app pools + migrator + monitor + replication + 
 
 - `backup` container runs `pgbackrest server` (TLS) and holds `repo1` at `/var/lib/pgbackrest`, mounted from `BACKUP_PATH` (host disk) or a named volume.
 - Each `pgN` runs the pgBackRest client (`repo1-host=backup`, `repo1-host-type=tls`, `archive-async=y`, spool dir) and a `pgbackrest server` so the repo host can run backups against it.
-- Repo host config lists `pg1-host..pg3-host`; pgBackRest identifies the current primary automatically. `backup-standby=y` copies data files from a standby to spare the primary.
+- Repo host config lists `pg1-host..pg3-host`; pgBackRest identifies the current primary automatically. `backup-standby=prefer` copies data files from a standby to spare the primary and falls back to the primary if none is available (so a scheduled backup never fails because replicas are down). Note: `pgbackrest check` still needs every configured host reachable; backups do not.
 - Schedule (supercronic in `backup`): full weekly (Sun 02:00), differential daily (Mon–Sat 02:00). `repo1-retention-full=2`.
 - Repo encryption: `repo1-cipher-type=aes-256-cbc`, passphrase from secrets.
-- Stanza created by a one-off `backup-init` job once the cluster is healthy.
+- Stanza created by an idempotent bootstrap (`init.sh`) run inside the `backup` container once a primary exists (retried until it succeeds): `stanza-create`, `check`, first full backup. (A separate one-shot compose service was dropped because `docker compose up --wait` treats an exited container as a failure.)
+- pgBackRest requires TLS keys owned by the service user or root; a root `tls-init` one-shot copies `secrets/pgbackrest/<host>/` into per-host volumes with the right owner and mode 0600.
+- Replica creation: Patroni `pgbackrest` method runs `pgbackrest --stanza=main --delta --type=standby restore` (`no_leader`, `keep_data`), falling back to `basebackup` (used for the very first replicas, before the repo has a backup). Patroni blanks `restore_command` on the primary; it applies on replicas.
+- The PITR drill restores in a scratch container with no network, the repo mounted read-only and archiving disabled, so it can never write to the live repo.
 - TLS certs for pgBackRest come from `scripts/gen-certs.sh` (local CA) into `secrets/` (gitignored).
 - `repo2` (S3-compatible offsite) block is present but commented; enabling it is env-only.
 - **PITR drill (`scripts/pitr-drill.sh`):**

@@ -1,0 +1,3 @@
+# supercronic crontab (UTC). Full weekly (Sun 02:00), differential on the other days.
+0 2 * * 0 pgbackrest --stanza=main backup --type=full
+0 2 * * 1-6 pgbackrest --stanza=main backup --type=diff
